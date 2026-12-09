@@ -1,6 +1,7 @@
 var config = {};
 
-config.mta_key = ''
+// Set ALERTS_TOKEN in the server environment. Call /me over HTTPS with
+// Authorization: Bearer <ALERTS_TOKEN> to request a departure text.
 config.my_number = '+11234567890'
 config.twilio_number = '+11234567890'
 config.twilio_sid = ''

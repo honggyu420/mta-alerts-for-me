@@ -1,15 +1,10 @@
-var express = require('express');
-var GtfsRealtimeBindings = require('gtfs-realtime-bindings');
-var request = require('request');
-var path = require('path'),
-cookieParser = require('cookie-parser'),
-bodyParser = require('body-parser'),
-fs = require('fs'),
-request = require('request'),
-querystring = require('querystring');
-config = require('./config/config')
+const express = require('express');
+const path = require('node:path');
+const protobuf = require('protobufjs');
+const config = require('./config/config');
+const FeedMessage = protobuf.loadSync(path.join(__dirname, 'gtfs-realtime.proto'))
+  .lookupType('transit_realtime.FeedMessage');
 
-const mta_key = config.mta_key
 const my_number = config.my_number
 const twilio_number = config.twilio_number
 const twilio_sid = config.twilio_sid
@@ -22,15 +17,6 @@ var app = express();
 app.listen(8000, function() {
     console.log("server online on port 8000");
 });
-let allowCrossDomain = function(req, res, next) {
-  res.header('Access-Control-Allow-Origin', "*");
-  res.header('Access-Control-Allow-Headers', "*");
-  next();
-}
-app.use(allowCrossDomain);
-app.use(bodyParser.json());
-app.use(bodyParser.urlencoded({ extended: false }));
-app.use(cookieParser());
 app.use(express.static(path.join(__dirname, 'public')));
 
 var epochToHHMM = function(epoch) {
@@ -49,8 +35,8 @@ var epochToHHMM = function(epoch) {
 
 var formatMessage = function(data) {
     let message = "\nDEPARTURES:\n"
-    kingston_count = 0;
-    nostrand_count = 0;
+    let kingston_count = 0;
+    let nostrand_count = 0;
     for (let departure of data) {
         let time = epochToHHMM(departure.arrival_time)
         if (departure.stop === 'kingston' && kingston_count != 3 && departure.minutes_left > 5) {
@@ -73,7 +59,8 @@ var getKingstonNostrandStopTimes = function(feed) {
   feed.entity.forEach(entity => {
     if (entity.tripUpdate) {
         entity.tripUpdate.stopTimeUpdate.forEach(time => {
-            let arrival_time = time.arrival.time.low
+            if (!time.arrival || !time.arrival.time) return;
+            let arrival_time = Number(time.arrival.time)
             let seconds_left = arrival_time - now
             let minutes_left = Math.floor(seconds_left/60)
             if (minutes_left > 0) {
@@ -101,38 +88,23 @@ var getKingstonNostrandStopTimes = function(feed) {
   return data
 }
 
-var getNextDepartures = function(req, res, next) {
-    var requestSettings = {
-      method: 'GET',
-      url: `http://datamine.mta.info/mta_esi.php?key=${mta_key}&feed_id=26`,
-      encoding: null
-    };
-
-    request(requestSettings, function (error, response, body) {
-      if (error || response.statusCode != 200) {
-        res.error("something bad happened while acquiring feed data")
-      } else {
-        // decode feed
-        let feed = GtfsRealtimeBindings.transit_realtime.FeedMessage.decode(body);
-
-        // acquire relevant data
-        let data = getKingstonNostrandStopTimes(feed)
-
-        // format data as text massage
-        let message = formatMessage(data);
-
-        // send using twilio client
-        client.messages.create({
-          to: my_number,
-          from: twilio_number,
-          body: message
-        }).then(message => {
-          res.send(data);
-        }).catch(error => {
-          next(error)
-        })
-      }
-    });
+async function getNextDepartures(req, res, next) {
+  if (!process.env.ALERTS_TOKEN || req.get('Authorization') !== `Bearer ${process.env.ALERTS_TOKEN}`) {
+    return res.sendStatus(401);
+  }
+  try {
+    const response = await fetch(
+      'https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs-ace',
+      { signal: AbortSignal.timeout(10000) }
+    );
+    if (!response.ok) return res.sendStatus(502);
+    const feed = FeedMessage.decode(new Uint8Array(await response.arrayBuffer()));
+    const data = getKingstonNostrandStopTimes(feed);
+    await client.messages.create({ to: my_number, from: twilio_number, body: formatMessage(data) });
+    res.send(data);
+  } catch (error) {
+    next(error);
+  }
 }
 
 app.get('/me', getNextDepartures);
